@@ -1,0 +1,169 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v[0-9]*.[0-9]*.[0-9]*'
+      - '[0-9]*.[0-9]*.[0-9]*'
+
+permissions:
+  contents: write
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+    steps:
+      - name: Validate and normalize tag version
+        id: meta
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          if [[ ! "$TAG_NAME" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Error: Tag '$TAG_NAME' does not match vX.X.X or X.X.X" >&2
+            exit 1
+          fi
+          VERSION="${TAG_NAME#v}"
+          echo "tag=${TAG_NAME}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "Release tag: ${TAG_NAME} -> version: ${VERSION}"
+
+  build-windows:
+    needs: prepare
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies and PyInstaller
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller
+
+      - name: Build Windows executable
+        run: |
+          pyinstaller --onefile --clean --name attack_kfx_worker `
+            --collect-all PIL `
+            --collect-all google.genai `
+            --collect-all pydantic `
+            --collect-all pydantic_core `
+            --collect-data certifi `
+            --hidden-import PIL._imagingft `
+            attack_kfx_worker.py
+
+      - name: Smoke-test Windows executable
+        run: .\dist\attack_kfx_worker.exe --help
+
+      - name: Package Windows release zip
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          New-Item -ItemType Directory -Force -Path release-windows | Out-Null
+          Copy-Item dist\attack_kfx_worker.exe release-windows\attack_kfx_worker.exe
+          Copy-Item attack_kfx.lua release-windows\attack_kfx.lua
+          $zipPath = "aegisub-attack-kfx-v$env:VERSION-windows.zip"
+          Compress-Archive -Path release-windows\* -DestinationPath $zipPath -Force
+
+      - name: Upload Windows zip artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-release
+          path: aegisub-attack-kfx-v${{ needs.prepare.outputs.version }}-windows.zip
+          if-no-files-found: error
+
+  build-linux:
+    needs: prepare
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install system libraries for raqm and zip
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libfribidi0 libharfbuzz0b zip
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies and PyInstaller
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller
+
+      - name: Build Linux binary
+        run: |
+          FRIBIDI_SO="$(ldconfig -p | awk '/libfribidi\.so\.0/{print $NF; exit}')"
+          EXTRA_ARGS=()
+          if [ -n "$FRIBIDI_SO" ] && [ -f "$FRIBIDI_SO" ]; then
+            echo "Bundling libfribidi: ${FRIBIDI_SO}"
+            EXTRA_ARGS+=(--add-binary "${FRIBIDI_SO}:.")
+          fi
+          pyinstaller --onefile --clean --name attack_kfx_worker \
+            --collect-all PIL \
+            --collect-all google.genai \
+            --collect-all pydantic \
+            --collect-all pydantic_core \
+            --collect-data certifi \
+            --hidden-import PIL._imagingft \
+            "${EXTRA_ARGS[@]}" \
+            attack_kfx_worker.py
+          chmod +x dist/attack_kfx_worker
+
+      - name: Smoke-test Linux binary
+        run: ./dist/attack_kfx_worker --help
+
+      - name: Package Linux release zip
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          mkdir -p release-linux
+          cp dist/attack_kfx_worker release-linux/attack_kfx_worker
+          chmod +x release-linux/attack_kfx_worker
+          cp attack_kfx.lua release-linux/attack_kfx.lua
+          cd release-linux
+          zip -9 "../aegisub-attack-kfx-v${VERSION}-linux.zip" attack_kfx_worker attack_kfx.lua
+
+      - name: Upload Linux zip artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-release
+          path: aegisub-attack-kfx-v${{ needs.prepare.outputs.version }}-linux.zip
+          if-no-files-found: error
+
+  release:
+    needs: [prepare, build-windows, build-linux]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          WIN_ZIP="release-assets/aegisub-attack-kfx-v${VERSION}-windows.zip"
+          LINUX_ZIP="release-assets/aegisub-attack-kfx-v${VERSION}-linux.zip"
+          TITLE="Aegisub Arabic Attack KFX v${VERSION}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$WIN_ZIP" "$LINUX_ZIP" --clobber
+            gh release edit "$TAG" --title "$TITLE"
+          else
+            gh release create "$TAG" "$WIN_ZIP" "$LINUX_ZIP" \
+              --title "$TITLE" \
+              --generate-notes
+          fi
